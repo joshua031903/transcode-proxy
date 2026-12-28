@@ -37,8 +37,18 @@ const ALLOWED_UPSTREAM_HOSTS = (process.env.ALLOWED_UPSTREAM_HOSTS || '')
   .filter(Boolean);
 
 const activeChildren = new Set();
+const activeStreamByKey = new Map();
+const activeSubByKey = new Map();
 const probeCache = new Map();
+const keyframeCache = new Map();
 const PROBE_CACHE_TTL_MS = 10 * 60 * 1000;
+const KEYFRAME_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function getClientKey(req, upstreamUrl) {
+  const fwd = (req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const ip = fwd || req.socket?.remoteAddress || 'anon';
+  return `${ip}|${upstreamUrl}`;
+}
 
 function checkBinary(bin) {
   return new Promise((resolve) => {
@@ -235,6 +245,14 @@ function handleStream(req, res, urlObj) {
   const check = validateUpstreamUrl(urlObj.searchParams.get('url'));
   if (!check.ok) return sendJson(req, res, 400, { error: check.error });
 
+  // Immediately preempt any lingering stream from the same viewer + file so rapid seeks never hit 429
+  const streamKey = getClientKey(req, check.url);
+  const prevChild = activeStreamByKey.get(streamKey);
+  if (prevChild) {
+    killChild(prevChild);
+    activeStreamByKey.delete(streamKey);
+  }
+
   if (activeChildren.size >= MAX_CONCURRENT) {
     return sendJson(req, res, 429, { error: `Proxy busy (max ${MAX_CONCURRENT} concurrent streams)` });
   }
@@ -287,6 +305,10 @@ function handleStream(req, res, urlObj) {
 
   const ffmpeg = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   activeChildren.add(ffmpeg);
+  activeStreamByKey.set(streamKey, ffmpeg);
+  const releaseStream = () => {
+    if (activeStreamByKey.get(streamKey) === ffmpeg) activeStreamByKey.delete(streamKey);
+  };
 
   let headersSent = false;
   let stderrBuf = '';
@@ -320,6 +342,7 @@ function handleStream(req, res, urlObj) {
 
   ffmpeg.on('error', (err) => {
     activeChildren.delete(ffmpeg);
+    releaseStream();
     if (!headersSent && !res.headersSent) {
       sendJson(req, res, 500, { error: `Failed to start ffmpeg: ${err.message}` });
     } else if (!res.destroyed) {
@@ -329,6 +352,7 @@ function handleStream(req, res, urlObj) {
 
   ffmpeg.on('close', (code) => {
     activeChildren.delete(ffmpeg);
+    releaseStream();
     if (!headersSent && !res.headersSent) {
       sendJson(req, res, 502, { error: stderrBuf.trim() || `ffmpeg exited with code ${code}` });
     } else if (!res.destroyed && !res.writableEnded) {
@@ -337,8 +361,8 @@ function handleStream(req, res, urlObj) {
   });
 
   // Kill FFmpeg immediately when the user seeks, switches tracks, or closes player
-  req.on('close', () => killChild(ffmpeg));
-  res.on('close', () => killChild(ffmpeg));
+  req.on('close', () => { releaseStream(); killChild(ffmpeg); });
+  res.on('close', () => { releaseStream(); killChild(ffmpeg); });
 }
 
 function handleSubtitle(req, res, urlObj) {
@@ -370,8 +394,19 @@ function handleSubtitle(req, res, urlObj) {
     'pipe:1',
   );
 
+  const subKey = getClientKey(req, check.url);
+  const prevSub = activeSubByKey.get(subKey);
+  if (prevSub) {
+    killChild(prevSub);
+    activeSubByKey.delete(subKey);
+  }
+
   const ffmpeg = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   activeChildren.add(ffmpeg);
+  activeSubByKey.set(subKey, ffmpeg);
+  const releaseSub = () => {
+    if (activeSubByKey.get(subKey) === ffmpeg) activeSubByKey.delete(subKey);
+  };
 
   let headersSent = false;
   let stderrBuf = '';
@@ -394,23 +429,30 @@ function handleSubtitle(req, res, urlObj) {
   });
   ffmpeg.on('error', (err) => {
     activeChildren.delete(ffmpeg);
+    releaseSub();
     if (!headersSent && !res.headersSent) sendJson(req, res, 500, { error: err.message });
     else if (!res.destroyed) res.end();
   });
   ffmpeg.on('close', (code) => {
     activeChildren.delete(ffmpeg);
+    releaseSub();
     if (!headersSent && !res.headersSent) {
       sendJson(req, res, 422, { error: stderrBuf.trim() || `Could not extract subtitle track (exit ${code})` });
     } else if (!res.destroyed && !res.writableEnded) {
       res.end();
     }
   });
-  req.on('close', () => killChild(ffmpeg));
-  res.on('close', () => killChild(ffmpeg));
+  req.on('close', () => { releaseSub(); killChild(ffmpeg); });
+  res.on('close', () => { releaseSub(); killChild(ffmpeg); });
 }
 
 function findActualKeyframeStart(upstreamUrl, startSec) {
   if (!startSec || startSec <= 0) return Promise.resolve(0);
+  const cKey = `${upstreamUrl}|${Math.round(startSec)}`;
+  const cached = keyframeCache.get(cKey);
+  if (cached && Date.now() - cached.ts < KEYFRAME_CACHE_TTL_MS) {
+    return Promise.resolve(cached.actual);
+  }
   return new Promise((resolve) => {
     const proc = spawn(FFPROBE_BIN, [
       '-v', 'error',
@@ -433,6 +475,8 @@ function findActualKeyframeStart(upstreamUrl, startSec) {
       const firstLine = out.trim().split(/\r?\n/)[0] || '';
       const val = parseFloat(firstLine.split(',')[0]);
       if (Number.isFinite(val) && val >= 0 && val <= startSec + 0.5) {
+        if (keyframeCache.size > 300) keyframeCache.clear();
+        keyframeCache.set(cKey, { ts: Date.now(), actual: val });
         resolve(val);
       } else {
         resolve(startSec);
