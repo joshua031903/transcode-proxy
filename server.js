@@ -62,7 +62,7 @@ function getCorsHeaders(req) {
     'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Range, X-Proxy-Token',
-    'Access-Control-Expose-Headers': 'Content-Type, X-Start-Offset',
+    'Access-Control-Expose-Headers': 'Content-Type, X-Start-Offset, X-CopyTS',
   };
 }
 
@@ -350,6 +350,8 @@ function handleSubtitle(req, res, urlObj) {
   const args = [
     '-hide_banner',
     '-loglevel', 'error',
+    '-probesize', '2000000',
+    '-analyzeduration', '2000000',
     '-reconnect', '1',
     '-reconnect_streamed', '1',
     '-reconnect_delay_max', '5',
@@ -361,6 +363,7 @@ function handleSubtitle(req, res, urlObj) {
     '-i', check.url,
     '-vn', '-an', '-dn',
     '-map', `0:s:${subIdx}`,
+    '-copyts',
     '-c:s', 'webvtt',
     '-flush_packets', '1',
     '-f', 'webvtt',
@@ -380,6 +383,7 @@ function handleSubtitle(req, res, urlObj) {
         'Cache-Control': 'no-store',
         'X-Accel-Buffering': 'no',
         'X-Start-Offset': String(startSec),
+        'X-CopyTS': '1',
         ...getCorsHeaders(req),
       });
     }
@@ -403,6 +407,38 @@ function handleSubtitle(req, res, urlObj) {
   });
   req.on('close', () => killChild(ffmpeg));
   res.on('close', () => killChild(ffmpeg));
+}
+
+function findActualKeyframeStart(upstreamUrl, startSec) {
+  if (!startSec || startSec <= 0) return Promise.resolve(0);
+  return new Promise((resolve) => {
+    const proc = spawn(FFPROBE_BIN, [
+      '-v', 'error',
+      '-select_streams', 'v:0',
+      '-skip_frame', 'nokey',
+      '-read_intervals', `${startSec.toFixed(2)}%+#1`,
+      '-show_entries', 'packet=pts_time',
+      '-of', 'csv=p=0',
+      upstreamUrl,
+    ], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    const timer = setTimeout(() => {
+      killChild(proc);
+      resolve(startSec);
+    }, 6000);
+    proc.stdout.on('data', (c) => { out += c.toString('utf8'); });
+    proc.on('error', () => { clearTimeout(timer); resolve(startSec); });
+    proc.on('close', () => {
+      clearTimeout(timer);
+      const firstLine = out.trim().split(/\r?\n/)[0] || '';
+      const val = parseFloat(firstLine.split(',')[0]);
+      if (Number.isFinite(val) && val >= 0 && val <= startSec + 0.5) {
+        resolve(val);
+      } else {
+        resolve(startSec);
+      }
+    });
+  });
 }
 
 const server = http.createServer(async (req, res) => {
@@ -440,6 +476,14 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       return sendJson(req, res, 502, { error: err.message || 'ffprobe failed' });
     }
+  }
+
+  if (pathname === '/keyframe') {
+    const check = validateUpstreamUrl(urlObj.searchParams.get('url'));
+    if (!check.ok) return sendJson(req, res, 400, { error: check.error });
+    const reqStart = Math.max(0, parseFloat(urlObj.searchParams.get('start') || '0') || 0);
+    const actual = await findActualKeyframeStart(check.url, reqStart);
+    return sendJson(req, res, 200, { requested: reqStart, actual });
   }
 
   if (pathname === '/stream') {
