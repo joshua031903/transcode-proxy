@@ -10,7 +10,7 @@
  *   GET /health
  *   GET /probe?url=<STREAM_URL>[&token=<PROXY_TOKEN>]
  *   GET /stream?url=<STREAM_URL>&audio=<IDX>[&start=<SEC>][&videoMode=copy|h264][&token=<PROXY_TOKEN>]
- *   GET /subtitle?url=<STREAM_URL>&index=<SUB_IDX>[&token=<PROXY_TOKEN>]
+ *   GET /subtitle?url=<STREAM_URL>&index=<SUB_IDX>[&start=<SEC>][&token=<PROXY_TOKEN>]
  */
 
 import http from 'node:http';
@@ -21,14 +21,14 @@ const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || '0.0.0.0';
 const FFMPEG_BIN = process.env.FFMPEG_PATH || 'ffmpeg';
 const FFPROBE_BIN = process.env.FFPROBE_PATH || 'ffprobe';
-const PROXY_TOKEN = (process.env.PROXY_TOKEN || '').trim();
+const PROXY_TOKEN = ''; // Disabled — rely on ALLOWED_UPSTREAM_HOSTS + ALLOWED_ORIGINS instead (or restore process.env.PROXY_TOKEN)
 const AUDIO_BITRATE = process.env.AUDIO_BITRATE || '192k';
 const AUDIO_CHANNELS = String(Number(process.env.AUDIO_CHANNELS) || 2);
 const MAX_CONCURRENT = Math.max(1, Number(process.env.MAX_CONCURRENT_STREAMS) || 4);
 
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '*')
   .split(',')
-  .map((s) => s.trim())
+  .map((s) => s.trim().replace(/\/+$/, ''))
   .filter(Boolean);
 
 const ALLOWED_UPSTREAM_HOSTS = (process.env.ALLOWED_UPSTREAM_HOSTS || '')
@@ -345,42 +345,64 @@ function handleSubtitle(req, res, urlObj) {
   const check = validateUpstreamUrl(urlObj.searchParams.get('url'));
   if (!check.ok) return sendJson(req, res, 400, { error: check.error });
   const subIdx = Math.max(0, parseInt(urlObj.searchParams.get('index') || '0', 10) || 0);
+  const startSec = Math.max(0, parseFloat(urlObj.searchParams.get('start') || '0') || 0);
 
-  const ffmpeg = spawn(FFMPEG_BIN, [
+  const args = [
     '-hide_banner',
     '-loglevel', 'error',
+    '-reconnect', '1',
+    '-reconnect_streamed', '1',
+    '-reconnect_delay_max', '5',
+  ];
+  if (startSec > 0) {
+    args.push('-ss', startSec.toFixed(2));
+  }
+  args.push(
     '-i', check.url,
+    '-vn', '-an', '-dn',
     '-map', `0:s:${subIdx}`,
+    '-c:s', 'webvtt',
+    '-flush_packets', '1',
     '-f', 'webvtt',
     'pipe:1',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  );
+
+  const ffmpeg = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   activeChildren.add(ffmpeg);
 
   let headersSent = false;
+  let stderrBuf = '';
   ffmpeg.stdout.on('data', (chunk) => {
     if (!headersSent && !res.headersSent) {
       headersSent = true;
       res.writeHead(200, {
         'Content-Type': 'text/vtt; charset=utf-8',
-        'Cache-Control': 'public, max-age=3600',
+        'Cache-Control': 'no-store',
+        'X-Accel-Buffering': 'no',
+        'X-Start-Offset': String(startSec),
         ...getCorsHeaders(req),
       });
     }
     if (!res.destroyed && !res.writableEnded) res.write(chunk);
   });
+  ffmpeg.stderr.on('data', (chunk) => {
+    if (stderrBuf.length < 1500) stderrBuf += chunk.toString('utf8');
+  });
   ffmpeg.on('error', (err) => {
     activeChildren.delete(ffmpeg);
-    if (!headersSent) sendJson(req, res, 500, { error: err.message });
+    if (!headersSent && !res.headersSent) sendJson(req, res, 500, { error: err.message });
+    else if (!res.destroyed) res.end();
   });
   ffmpeg.on('close', (code) => {
     activeChildren.delete(ffmpeg);
     if (!headersSent && !res.headersSent) {
-      sendJson(req, res, 422, { error: `Could not extract subtitle track (exit ${code})` });
+      sendJson(req, res, 422, { error: stderrBuf.trim() || `Could not extract subtitle track (exit ${code})` });
     } else if (!res.destroyed && !res.writableEnded) {
       res.end();
     }
   });
   req.on('close', () => killChild(ffmpeg));
+  res.on('close', () => killChild(ffmpeg));
 }
 
 const server = http.createServer(async (req, res) => {
