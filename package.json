@@ -1,0 +1,13 @@
+{
+  "name": "mov-transcode-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency FFmpeg audio-only transcode proxy for Personal Netflix Cloudflare Worker",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
